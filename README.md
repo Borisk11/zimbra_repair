@@ -1,110 +1,112 @@
-# Восстановление Zimbra после сбоя: лечим базу и возвращаем «потерянные» письма
+# Recovering Zimbra After a Crash: Repairing the Database and Restoring "Missing" Emails
 
-Практический разбор восстановления почтового сервера Zimbra после аварии: диагностика повреждённой базы `mail_item`, поиск «осиротевших» писем в `store`, дедупликация, импорт с корректным UTF-8, лечение ошибки `Missing Blob` и пересборка индекса.
+A practical walkthrough for recovering a Zimbra mail server after a failure: diagnosing a corrupted `mail_item` database, finding orphaned messages in `store`, deduplicating, importing with correct UTF-8, fixing `Missing Blob` errors, and rebuilding the search index.
 
-> **Важно:** команды проверены в реальной восстановительной работе. Домены, адреса и данные в примерах анонимизированы. Перед выполнением делайте резервные копии и проверяйте команды в своей среде.
+> **Important:** These commands were used in a real recovery. Domains, addresses, and data in examples are anonymized. Make backups and verify every command in your own environment before running it.
 
-## Сценарий
+*[Русская версия](README.ru.md)*
 
-Почтовый сервер **Zimbra OSE 8.8.15** на **Ubuntu 16.04** пережил аварию. Сервер не поднимался, пришлось восстанавливать работоспособность почты, а затем возвращать письма, которые не отобразились в ящиках.
+## Scenario
 
-В статье — весь путь:
+A **Zimbra OSE 8.8.15** server on **Ubuntu 16.04** suffered a crash. The server would not come up, so we had to restore mail service first and then bring back messages that no longer appeared in mailboxes.
 
-- оживление сервера и базы MySQL/MariaDB (InnoDB recovery);
-- починка повреждённых таблиц;
-- восстановление счётчиков и системных папок ящиков;
-- поиск писем, которые есть в `store`, но отсутствуют в `mail_item`;
-- дедупликация и безопасный импорт;
-- лечение `Missing Blob`;
-- пересборка поискового индекса.
+This document covers the full path:
+
+- bringing the server and MySQL/MariaDB back up (InnoDB recovery);
+- repairing damaged tables;
+- restoring mailbox counters and system folders;
+- finding messages that exist in `store` but are missing from `mail_item`;
+- deduplication and safe import;
+- fixing `Missing Blob`;
+- rebuilding the search index.
 
 ---
 
-## Шаг 0. Оживляем сервер и лечим базу MySQL
+## Step 0. Bring the Server Up and Repair the MySQL Database
 
-Авария проявилась тем, что сервисы не стартовали: `mysqld` падал на старте, журналы росли с ошибками повреждения, почта стояла.
+The failure showed up as services not starting: `mysqld` crashed at startup, logs filled with corruption errors, and mail was down.
 
-### 0.1. Останавливаем все службы
+### 0.1. Stop All Services
 
 ```bash
 sudo su - zimbra -c "zmcontrol stop"
 
-# убеждаемся, что не осталось процессов-зомби
+# make sure no zombie processes remain
 ps aux | grep -E 'mysqld|java' | grep -v grep
 ```
 
-MySQL в Zimbra запускается отдельным сценарием, и просто «убить» его через `zmcontrol` может быть недостаточно. Если процессы остались:
+MySQL in Zimbra is started by a separate script, so killing it through `zmcontrol` may not be enough. If processes remain:
 
 ```bash
 sudo pkill -9 mysqld_safe
 sudo pkill -9 mysqld
 ```
 
-### 0.2. Первый запуск и диагностика
+### 0.2. First Start and Diagnostics
 
 ```bash
 sudo su - zimbra -c "mysqladmin ping" 2>&1
 tail -200 /opt/zimbra/log/mysql_error.log
 ```
 
-Если `mysqld` при старте спотыкается об InnoDB (ошибки про `redo/undo log`, `page corruption`, `ibdata`), штатно база не поднимется. Для этого случая в MySQL есть аварийный режим `innodb_force_recovery`. Он заставляет InnoDB обрабатывать повреждённые страницы «сносно» вместо перезапуска.
+If `mysqld` trips over InnoDB at startup (`redo/undo log` errors, `page corruption`, `ibdata` issues), the database will not come up normally. For this case MySQL has an emergency mode: `innodb_force_recovery`. It makes InnoDB handle damaged pages more permissively instead of crashing.
 
-### 0.3. Аварийный режим: `innodb_force_recovery`
+### 0.3. Emergency Mode: `innodb_force_recovery`
 
-Уровни 1–6 задают, насколько агрессивно InnoDB игнорирует повреждения. Начинаем с минимального (1) и повышаем, если сервер не стартует:
+Levels 1-6 control how aggressively InnoDB ignores corruption. Start with the lowest (1) and increase only if the server still does not start:
 
-| Уровень | Что делает | Риск |
+| Level | Behavior | Risk |
 |---:|---|---|
-| 1 | Продолжать при наличии потерянных/повреждённых страниц redo-лога | Низкий |
-| 2 | Не выполнять фоновые операции | **Нельзя писать данные** |
-| 3 | Не откатывать транзакции (uncommitted-изменения принимаются) | Средний |
-| 4 | Не вычислять статистику по таблицам | Режим «только чтение» |
-| 5 | Не проверять undo-логи | Высокий |
-| 6 | Не читать логи повторения из файла | Самый грубый режим |
+| 1 | Continue after lost/corrupted redo log pages | Low |
+| 2 | Do not run background operations | **No writes allowed** |
+| 3 | Do not roll back transactions (uncommitted changes are accepted) | Medium |
+| 4 | Do not calculate table statistics | Read-only mode |
+| 5 | Do not check undo logs | High |
+| 6 | Do not read redo logs from file | Most aggressive mode |
 
-Правило простое: поднимаемся до той ступени, где `mysqld` стартует, а ниже стараемся не опускаться дальше. Уровень 4 и выше — режим «только чтение»: никакой записи, никакой штатной работы, только выгрузка данных.
+Simple rule: go up to the level where `mysqld` starts, and do not go higher than necessary. Level 4 and above is effectively read-only: no writes, no normal operation, use it only to dump data.
 
 ```bash
-# в конфиг добавляем в секцию [mysqld]
+# add to the [mysqld] section in the config
 sudo su - zimbra -c "sed -i '/\[mysqld\]/a innodb_force_recovery=1' /opt/zimbra/conf/my.cnf"
 
-# ручной запуск mysqld_safe с тем же конфигом
+# manual start with the same config
 sudo su - zimbra -c "/opt/zimbra/common/bin/mysqld_safe --defaults-file=/opt/zimbra/conf/my.cnf &" 2>&1
 tail -100 /opt/zimbra/log/mysql_error.log
 ```
 
-**Замечание про пути:** бинарник `mysqld` лежит в `/opt/zimbra/common/bin`, данные — в `/opt/zimbra/db/data`, конфиг — `/opt/zimbra/conf/my.cnf`, сокет — `/opt/zimbra/data/tmp/mysql/mysql.sock`. Иногда сервер не стартует из-за несовпадения путей или прав на каталог данных.
+**Note about paths:** the `mysqld` binary is in `/opt/zimbra/common/bin`, data in `/opt/zimbra/db/data`, config in `/opt/zimbra/conf/my.cnf`, socket in `/opt/zimbra/data/tmp/mysql/mysql.sock`. Sometimes startup fails because of path or data-directory permission mismatches.
 
-### 0.4. Поднялись — сразу снимаем дамп
+### 0.4. Once It Starts, Dump Immediately
 
-В аварийном режиме делаем только выгрузку, минимум действий. Снимаем дампы всех баз, чтобы дальше чинить уже на копии:
+In emergency mode, do only the dump and keep actions to a minimum. Dump all databases so you can repair a copy:
 
 ```bash
 sudo su - zimbra -c "mysqldump --default-character-set=utf8 --all-databases > /opt/zimbra/backup/after_recovery.sql" 2>&1
 du -sh /opt/zimbra/backup/after_recovery.sql
 ```
 
-### 0.5. Чинка таблиц: что было повреждено и как лечили
+### 0.5. Repair Tables: What Was Damaged and How We Fixed It
 
-Zimbra-база смешанная: системные таблицы (`mysql.*`, `zimbra.*` без больших данных) и почтовые `mboxgroup*`. После восстановления из бэкапа и дополнения аварийным запуском часть таблиц не проходила проверки.
+The Zimbra database is mixed: system tables (`mysql.*`, `zimbra.*` without large payloads) and mail tables (`mboxgroup*`). After restoring from backup and supplementing with the emergency start, some tables failed checks.
 
-Инвентаризация повреждений:
+Inventory the damage:
 
 ```bash
-# проверка всех таблиц всех БД
+# check all tables in all databases
 sudo su - zimbra -c "mysqlcheck -u root -p --all-databases" 2>&1 | grep -E 'error|corrupt|OK' | head -50
 
-# точечно по конкретной почтовой базе, mail_item — самое проблемное место
+# target a specific mail DB; mail_item is usually the most problematic
 sudo su - zimbra -c "mysqlcheck -u root -p mboxgroup11 mail_item" 2>&1
 ```
 
-Многие ошибки InnoDB лечатся не «починкой» на месте (как у MyISAM), а пересозданием таблицы. Рабочий приём — создать пустую копию структуры и перелить данные, отбрасывая битые строки:
+Many InnoDB errors are fixed not by "repair in place" (like MyISAM) but by recreating the table. A practical method is to create an empty table with the same structure and copy data over, skipping bad rows:
 
 ```sql
 CREATE TABLE mail_item_new LIKE mail_item;
 INSERT IGNORE INTO mail_item_new SELECT * FROM mail_item;
 
--- решение принимали по количеству потерянных строк
+-- decide based on how many rows were lost
 SELECT COUNT(*) FROM mail_item_new;
 SELECT COUNT(*) FROM mail_item;
 
@@ -112,46 +114,46 @@ DROP TABLE mail_item;
 RENAME TABLE mail_item_new TO mail_item;
 ```
 
-Для MyISAM-таблиц достаточно встроенного repair (`mysqlcheck -r` / `myisamchk`), для InnoDB это обычно не работает — там дамп+пересоздание или восстановление из бэкапа.
+For MyISAM tables, built-in repair is enough (`mysqlcheck -r` / `myisamchk`). For InnoDB that usually does not work; use dump+recreate or restore from backup.
 
-Дополнительно можно проверить таблицу штатными командами:
+You can also run a direct check:
 
 ```bash
 sudo su - zimbra -c "mysql -e 'CHECK TABLE mail_item; REPAIR TABLE mail_item;'" mboxgroup11 2>&1
 ```
 
-### 0.6. Возвращаем MySQL в штатный режим (до лечения ящиков!)
+### 0.6. Return MySQL to Normal Mode (Before Fixing Mailboxes!)
 
-Всё, что дальше (счётчики, папки, восстановление писем), делается уже на штатно работающем MySQL, обязательно после снятия дампа и чинки таблиц.
+Everything after this point (counters, folders, message restoration) should be done on a normally running MySQL, after the dump and table repairs.
 
 ```bash
-# убираем из конфига innodb_force_recovery
+# remove innodb_force_recovery from config
 sudo su - zimbra -c "sed -i '/innodb_force_recovery/d' /opt/zimbra/conf/my.cnf"
 
-# перезапуск честным образом
+# clean restart
 sudo su - zimbra -c "zmcontrol restart" 2>&1
 sudo su - zimbra -c "zmcontrol status"
 
-# убеждаемся, что MySQL работает штатно
+# confirm MySQL is healthy
 sudo su - zimbra -c "mysqladmin ping"
 ```
 
-**Важный нюанс порядка:** если править счётчики и папки в аварийном режиме `innodb_force_recovery` (особенно на высоких уровнях) — велик риск новых конфликтов и потери правок при перезапуске. Сначала поднимаем MySQL штатно, делаем контрольные запросы, и только потом лечим конкретные ящики.
+**Order matters:** if you change counters and folders while still in high `innodb_force_recovery` mode, you risk conflicts and losing changes on restart. Bring MySQL up normally first, run sanity checks, then fix specific mailboxes.
 
-### 0.7. Ящики, у которых «сломался» счётчик номеров
+### 0.7. Mailboxes With a Broken ID Counter
 
-После починки базы нашлись ящики, которые перестали отправлять и принимать почту: письмо вроде уходит, но «застревает», новые не приходят.
+After repairing the database, some mailboxes could neither send nor receive mail: outgoing messages got stuck, new messages did not arrive.
 
-Типичная причина — у ящика в таблице `mailbox` хранится `item_id_checkpoint` (номер следующего свободного id элемента). Во время лечения он мог оказаться меньше фактически занятых номеров. Zimbra начинает конфликтовать по id.
+Typical cause: the mailbox table stores `item_id_checkpoint` (the next free item id). During recovery it can become lower than ids already present. Zimbra then hits id conflicts.
 
 ```bash
-# смотрим счётчик и фактический max id по ящику
+# compare checkpoint with actual max id
 sudo su - zimbra -c "mysql --default-character-set=utf8 mboxgroup11 -t -e \
  \"SELECT mailbox_id, item_id_checkpoint FROM mailbox WHERE mailbox_id=11; \
    SELECT MAX(id) AS max_id FROM mail_item WHERE mailbox_id=11\""
 ```
 
-Лечение — поднять контрольную точку выше актуального максимума (с запасом):
+Fix: raise the checkpoint above the real maximum (with headroom):
 
 ```bash
 sudo su - zimbra -c "mysql mboxgroup11 -e \"
@@ -159,33 +161,33 @@ UPDATE mailbox SET item_id_checkpoint = 300000 WHERE mailbox_id=11;
 SELECT mailbox_id, item_id_checkpoint FROM mailbox WHERE mailbox_id=11;\""
 ```
 
-> Иногда аналогичная проверка нужна не только в `mboxgroup*`, но и в общесистемной таблице `mailbox` базы `zimbra` (id проверять по конкретному ящику).
+> Sometimes a similar check is needed not only in `mboxgroup*` but also in the shared `mailbox` table in the `zimbra` database (check by the specific mailbox id).
 
-Если симптом остался — перейти к проверке папок (п. 0.8): приём письма идёт через системные папки, и без них ящик тоже «молчит».
+If the symptom remains, check system folders (step 0.8): mail delivery depends on them.
 
-### 0.8. Ящики без системных папок
+### 0.8. Mailboxes Missing System Folders
 
-Другая находка — ящики, у которых в `mail_item` не оказалось строк `type=1` (папки: Inbox, Sent, Drafts, Trash...). Без них ящик не принимает и не отображает почту.
+Another finding: mailboxes where `mail_item` had no rows with `type=1` (folders such as Inbox, Sent, Drafts, Trash). Without them, the mailbox cannot receive or display mail.
 
-Диагностика:
+Diagnosis:
 
 ```bash
-# сколько вообще элементов по типам в ящике
+# count items by type
 sudo su - zimbra -c "mysql mboxgroup11 -t -e \
  \"SELECT type, COUNT(*) FROM mail_item WHERE mailbox_id=11 GROUP BY type\""
-# если строк type=1 нет — папки отсутствуют
+# if there are no type=1 rows, folders are missing
 ```
 
-Лечение — создать системные папки. Папки должны иметь строго определённые id (1..17) и корректные родительские связи, поэтому их не «выдумывают», а берут шаблон у здорового ящика из соседней базы и переносят, назначая новые `uuid` и нужный `mailbox_id`.
+Fix: recreate system folders. Folders must have specific ids (1..17) and correct parent relationships, so do not invent them; copy a template from a healthy mailbox in another database and adjust `uuid` and `mailbox_id`.
 
 ```bash
-# шаблон строк папок берем, например, у здорового ящика 129 из mboxgroup29
+# take folder rows from a healthy mailbox, e.g. mailbox 129 in mboxgroup29
 sudo su - zimbra -c "mysql mboxgroup29 -N -e \\
  \"SELECT id,name,parent_id,folder_id,flags,metadata FROM mail_item \\
    WHERE mailbox_id=129 AND type=1\""
 ```
 
-Пример вставки недостающих папок (значения `metadata/date/uuid` подставить из шаблона/актуальные):
+Example insert (substitute real `metadata/date/uuid` values):
 
 ```sql
 INSERT INTO mail_item (mailbox_id,id,type,parent_id,folder_id,date,size,
@@ -197,65 +199,65 @@ VALUES
 ;
 ```
 
-В нашем случае недостающие id (набор `1,2,3,4,5,6,7,8,9,10,11,13,14,15,16,17`) вычислялись как разность стандартного набора и уже существующих папок ящика. После восстановления папок проверяем, что ящик снова принимает письма и видит папки в веб-клиенте.
+In our case, missing ids (`1,2,3,4,5,6,7,8,9,10,11,13,14,15,16,17`) were computed as the difference between the standard set and existing folder ids. After restoring folders, verify the mailbox can receive mail and shows folders in webmail.
 
-### 0.9. Что это дало и где всплыла тема статьи
+### 0.9. What This Achieved and How the Main Problem Surfaced
 
-Сервер ожил: MySQL стартует, почта принимается и отправляется. Но во время лечения выяснилось: восстановленная база «младше» реального состояния `store`.
+The server was back: MySQL started, mail flowed in and out. But during recovery we found that the repaired database was "younger" than the actual `store` state.
 
-Таблица `mail_item` в `mboxgroup*` содержала не все записи о письмах — часть строк отсутствовала либо была повреждена и потеряна при пересоздании. Сами письма как blob-файлы в каталоге `store` остались на месте и целы.
+The `mail_item` table in `mboxgroup*` did not contain records for all messages: some rows were missing or were lost during table recreation. The message blob files in `store` were still there.
 
-Дальше — как найти эти «осиротевшие» письма и вернуть им записи в базе.
+The rest of this guide is about finding those orphaned messages and restoring their database records.
 
 ---
 
-## Симптомы и постановка задачи
+## Symptoms and Problem Statement
 
-После сбоя в некоторых ящиках письма «исчезли»: их нет ни в веб-клиенте, ни в IMAP, ни в поиске. При этом в каталоге `store` файлы на месте.
+After the crash, some mailboxes "lost" messages: they were missing from webmail, IMAP, and search. At the same time, files were present in `store`.
 
-**Диагноз:** повреждены/частично потеряны строки таблицы `mail_item` в одной из баз `mboxgroup*`, а сами blob-файлы не тронуты.
+**Diagnosis:** `mail_item` rows in one of the `mboxgroup*` databases were damaged or partially lost, but blob files were intact.
 
-**Задача:** вернуть письма в базу без потери содержимого и без создания дублей.
+**Goal:** restore messages to the database without losing content and without creating duplicates.
 
-## Как Zimbra хранит почту
+## How Zimbra Stores Mail
 
-Каждое письмо — это физический файл в `store` и строка в таблице `mail_item` в БД `mboxgroup*`.
+Each message is a physical file in `store` and a row in `mail_item` in a `mboxgroup*` database.
 
-Структура файла:
+File layout:
 
 ```text
 store/0/<mailbox_id>/msg/<dir>/<item_id>-<mod>.msg
 dir = item_id // 4096
 ```
 
-Пример: файл `262540-696006.msg` лежит в каталоге `64`.
+Example: `262540-696006.msg` is located in directory `64`.
 
-Важные поля `mail_item`:
+Important `mail_item` fields:
 
-| Поле | Назначение |
+| Field | Purpose |
 |---|---|
-| `type` | `1` — папка, `4` — беседа (conversation), `5` — письмо |
-| `folder_id`, `index_id`, `imap_id` | Связи/идентификаторы |
-| `date`, `size` | Дата и размер |
-| `blob_digest` | Контрольная сумма (SHA-256, base64) содержимого файла |
-| `mod_content`, `mod_metadata` | Счётчики изменений; `mod_content` должен совпадать с числом в имени файла |
-| `metadata` | bencode-словарь с метаданными письма |
+| `type` | `1` folder, `4` conversation, `5` message |
+| `folder_id`, `index_id`, `imap_id` | Links/identifiers |
+| `date`, `size` | Date and size |
+| `blob_digest` | Content checksum (SHA-256, base64) |
+| `mod_content`, `mod_metadata` | Change counters; `mod_content` must match the number in the file name |
+| `metadata` | bencode dictionary with message metadata |
 
-## Диагностика: где письмо есть, а в базе нет
+## Diagnosis: File Exists, DB Row Does Not
 
-Все запросы выполняем от пользователя `zimbra` (либо через `sudo su - zimbra`).
+Run queries as the `zimbra` user (or via `sudo su - zimbra`).
 
-Сначала смотрим, что есть в базе у ящика:
+First, inspect what the mailbox has in DB:
 
 ```bash
 sudo su - zimbra -c "mysql mboxgroup11 -N -e \"SELECT id,type,folder_id FROM mail_item WHERE mailbox_id=11\""
 ```
 
-Затем составляем инвентаризацию `store`: список файлов `<id>-<mod>.msg`. Письмо считаем потерянным, если файл есть, а подходящей строки `type=5` с этим `id` (или с тем же содержимым по хэшу) в базе нет.
+Then inventory `store`: list `<id>-<mod>.msg` files. A message is considered missing if the file exists but there is no matching `type=5` row with that `id` (or same content hash) in DB.
 
-## Собираем список «потерянных» писем
+## Collect the "Missing" Messages
 
-Скрипт сканирует `store` и выгружает кандидатов в TSV (`id`, `mod`, `from`, `to`, `subject`, `date`, `size`, `sha16`, каталог, путь).
+A script scans `store` and exports candidates to TSV (`id`, `mod`, `from`, `to`, `subject`, `date`, `size`, `sha16`, dir, path).
 
 ```python
 #!/usr/bin/env python3
@@ -263,27 +265,27 @@ sudo su - zimbra -c "mysql mboxgroup11 -N -e \"SELECT id,type,folder_id FROM mai
 import os, hashlib, re, email.header, email.utils
 
 MID = sys.argv[1]
-# ... идем по /opt/zimbra/store/0/<MID>/msg, ловим .msg, снимаем заголовки
+# ... walk /opt/zimbra/store/0/<MID>/msg, find .msg files, read headers
 ```
 
-**Тонкость окружения:** сервер на Ubuntu 16.04 / Zimbra 8, системный Python 3.5.2. При выводе не-ASCII обязательно указывать `PYTHONIOENCODING=utf-8`, иначе будет падение на кириллице:
+**Environment caveat:** the server was Ubuntu 16.04 / Zimbra 8 with system Python 3.5.2. When printing non-ASCII, always set `PYTHONIOENCODING=utf-8`, otherwise it crashes on Cyrillic:
 
 ```bash
 PYTHONIOENCODING=utf-8 /usr/bin/python3 report_missing.py 11 > restore_11.tsv
 ```
 
-## Дедупликация: не плодим дубли
+## Deduplication: Do Not Create Duplicates
 
-Среди кандидатов много повторов — одно письмо пришло дважды (разные часовые пояса, пересылки, повторные доставки).
+Among candidates there are many repeats: the same message delivered twice (time zones, forwarding, retries).
 
-Ключ дубликата — кортеж:
+Dedup key:
 
-- нормализованный `From` (без пробелов, кавычек, `<>`, в нижнем регистре);
-- нормализованный `To` (аналогично);
-- тема в нижнем регистре, схлопнутые пробелы;
-- дата в абсолютном времени (`email.utils.parsedate_tz` + `mktime_tz`).
+- normalized `From` (no spaces/quotes/`<>`, lowercase);
+- normalized `To` (same);
+- subject lowercased with collapsed whitespace;
+- date as absolute time (`email.utils.parsedate_tz` + `mktime_tz`).
 
-Пример: «14:27 +0200» и «15:27 +0300» — одно и то же письмо. В реале из ~19500 кандидатов дублей оказалось ~7900.
+Example: `14:27 +0200` and `15:27 +0300` are the same message. In our case, ~7900 duplicates out of ~19500 candidates.
 
 ```python
 def norm_addr(s):
@@ -296,33 +298,33 @@ def epoch(date_str):
 key = (norm_addr(frm), norm_addr(to), re.sub(r'\s+', ' ', subj).lower(), epoch(date))
 ```
 
-## Фильтрация по смыслу/правилам
+## Filtering by Relevance
 
-Перед восстановлением полезно отфильтровать мусор и ненужные письма:
+Before restoring, filter out junk and irrelevant messages:
 
-- исключить письма с темой, начинающейся на `[SPAM]`;
-- убрать служебные ящики (например, `billing@example.ru`);
-- проверять совпадение не только по `To`, но и по `Cc`.
+- exclude subjects starting with `[SPAM]`;
+- exclude service mailboxes (for example, `billing@example.ru`);
+- match not only `To`, but also `Cc`.
 
-Важно читать `To/Cc` из самих `.msg`-файлов, а не из сводного отчёта:
+Read `To/Cc` from the `.msg` files themselves, not from a summary report:
 
-- заголовки `Cc/To` могут быть folded, приходить на несколько строк; перед разбором нужно делать unfold;
-- письмо может быть адресовано пользователю только в `Received: ... for <user@example.ru>` (типичный случай Bcc) — такие письма тоже нужно учитывать;
-- темы могут быть в RFC2047 (`base64`/`quoted-printable`, UTF-8) — декодировать через `decode_header` / `make_header`.
+- `Cc/To` headers can be folded across lines; unfold before parsing;
+- a message may be addressed to the user only via `Received: ... for <user@example.ru>` (typical Bcc case) — keep these too;
+- subjects may be RFC2047-encoded (`base64`/`quoted-printable`, UTF-8) — decode with `decode_header` / `make_header`.
 
 ```python
-# разворачивание folded-заголовков
+# unfold folded headers
 txt = re.sub(r'\n[ \t]+', ' ', txt)
 
-# контроль, что письмо реально для user@example.ru
+# keep only messages actually addressed to user@example.ru
 if 'user@example.ru' in ' '.join([hdr_from, hdr_to, hdr_cc]).lower() \
    or re.search(r'for <user@example\.ru>', hdr_received):
     keep(c)
 ```
 
-## Генерируем SQL для вставки `mail_item`
+## Generate SQL for `mail_item` Inserts
 
-Берём отобранные `.msg` и формируем `INSERT`: берём `From/To/Subject/Date`, считаем SHA-256, собираем bencode-metadata и определяем папку (`Inbox/2` или `Sent/5`, если отправитель — сам ящик).
+Take selected `.msg` files and generate `INSERT` statements: extract `From/To/Subject/Date`, compute SHA-256, build bencode metadata, and choose the folder (`Inbox/2` or `Sent/5` if the sender is the mailbox itself).
 
 ```sql
 INSERT INTO mail_item
@@ -334,33 +336,33 @@ VALUES (11,262540,5,NULL,2,262540,262540,<ts>,<size>,
   '<meta>',1,1,<ts>,NULL);
 ```
 
-> **Кодировка — критична.** Загрузку выполнять так:
+> **Encoding is critical.** Load with:
 
 ```bash
 mysql --default-character-set=utf8 mboxgroup11 < /tmp/restore_11.sql
 ```
 
-Файл SQL должен быть сохранён в UTF-8 (при генерации использовать `encoding="utf-8"`).
+The SQL file must be saved as UTF-8 (use `encoding="utf-8"` when generating).
 
-## Симптом «Missing Blob for item N»
+## The "Missing Blob for item N" Symptom
 
-После вставки часть писем в UI не открывается. Причина обычно не в отсутствии файла, а в несовпадении метаданных.
+After inserting rows, some messages do not open in UI. The cause is usually not a missing file, but metadata mismatch.
 
-### Причина 1: `mod_content`
+### Cause 1: `mod_content`
 
-Если вставили строку с `mod_content=1`, а файл называется `<id>-<реальный_mod>.msg`, Zimbra ищет файл по `mod_content` и не находит его.
+If you inserted a row with `mod_content=1` but the file is named `<id>-<real_mod>.msg`, Zimbra looks up the file by `mod_content` and cannot find it.
 
-Лечение — выставить реальное число из имени файла:
+Fix: set the real number from the file name:
 
 ```sql
 UPDATE mail_item SET mod_content=696006 WHERE mailbox_id=11 AND id=262540;
 ```
 
-### Причина 2: `blob_digest`
+### Cause 2: `blob_digest`
 
-Если digest посчитан с ошибкой нормализации (например, base64 содержит `/`, а в SQL его случайно заменили) или не совпадает с реальным SHA-256 файла, Zimbra считает blob некорректным и показывает `Missing Blob`.
+If the digest was computed/stored incorrectly (for example, base64 was mangled) or does not match the actual file SHA-256, Zimbra treats the blob as invalid and shows `Missing Blob`.
 
-Лечение — пересчитать digest по файлу и обновить:
+Fix: recompute digest from the file and update:
 
 ```python
 import hashlib, base64
@@ -372,22 +374,22 @@ d = base64.b64encode(hashlib.sha256(open(path, 'rb').read()).digest()).decode()
 UPDATE mail_item SET blob_digest='...' WHERE mailbox_id=11 AND id=<id>;
 ```
 
-**Правило проверки:** base64 от SHA-256 — это всегда стандартная base64-кодировка. Проверяйте совпадение с значением, вычисленным по реальному файлу, а не «на глаз».
+**Validation rule:** SHA-256 base64 is standard base64. Compare with the value computed from the actual file, not by eye.
 
-## Пересборка поискового индекса (`zmprov rim`)
+## Rebuild the Search Index (`zmprov rim`)
 
-После правок БД нужно пересобрать индекс ящика. Перед этим иногда полезно удалить старый индекс:
+After DB fixes, rebuild the mailbox index. Sometimes it helps to remove the old index first:
 
 ```bash
 sudo su - zimbra -c "rm -rf /opt/zimbra/index/0/11"
 sudo su - zimbra -c "zmprov rim user@example.ru start"
 sudo su - zimbra -c "zmprov rim user@example.ru status"
-# ждать, пока статус станет idle
+# wait until status becomes idle
 ```
 
-На большом ящике (сотни тысяч писем) `rim` занимает заметное время. Проверяйте статус до `idle`.
+For a large mailbox (hundreds of thousands of messages), `rim` takes noticeable time. Check status until `idle`.
 
-## Проверка результата
+## Verify the Result
 
 ```sql
 mysql --default-character-set=utf8mb4 mboxgroup11 -t -e \
@@ -397,26 +399,26 @@ mysql --default-character-set=utf8mb4 mboxgroup11 -t -e \
   "SELECT id,folder_id,sender,subject,mod_content FROM mail_item WHERE mailbox_id=11 AND id=262540"
 ```
 
-Признаки успеха:
+Success criteria:
 
-- строки в БД на месте;
-- `sender/subject` читаемые (нет кракозябр);
-- `mod_content` совпадает с числом в имени файла;
-- `blob_digest` совпадает с SHA-256 файла;
-- письмо открывается в веб-клиенте;
-- поиск находит письмо после `rim`.
+- rows are present in DB;
+- `sender/subject` are readable (no mojibake);
+- `mod_content` matches the number in the file name;
+- `blob_digest` matches the file SHA-256;
+- the message opens in webmail;
+- search finds the message after `rim`.
 
-## Памятка (боевые грабли)
+## Field Notes (Battle-Tested Pitfalls)
 
-- Не выполнять восстановление под обычным пользователем: `zimbra` использует сокет `/opt/zimbra/data/tmp/mysql/mysql.sock`.
-- `PYTHONIOENCODING=utf-8` обязателен для Python 3.5 на Ubuntu 16.04 при выводе не-ASCII.
-- Загрузка SQL: `mysql --default-character-set=utf8`; сам файл SQL — в UTF-8.
-- Раскладка `store`: `store/0/<mbox_id>/msg/(item_id//4096)/<item_id>-<mod>.msg`.
-- Не читать только заголовки — делайте unfold для folded-строк `Cc/To` и проверяйте `Received: for <addr>` (Bcc).
-- Ключ дедупликации — абсолютное время, а не строка даты с часовым поясом.
-- `mod_content` в `mail_item` должен совпадать с числом в имени файла.
-- `blob_digest` — стандартный base64(SHA-256 файла), без текстовых «правок».
+- Do not run recovery as a regular user; Zimbra MySQL uses `/opt/zimbra/data/tmp/mysql/mysql.sock`.
+- `PYTHONIOENCODING=utf-8` is required for Python 3.5 on Ubuntu 16.04 when output contains non-ASCII.
+- Load SQL with `mysql --default-character-set=utf8`; save the SQL file as UTF-8.
+- `store` layout: `store/0/<mbox_id>/msg/(item_id//4096)/<item_id>-<mod>.msg`.
+- Do not read only the first header line — unfold folded `Cc/To` headers and check `Received: for <addr>` (Bcc).
+- Dedup key must use absolute time, not a date string with timezone text.
+- `mod_content` in `mail_item` must match the number in the file name.
+- `blob_digest` is standard base64(SHA-256 of the file), without manual text "fixes".
 
-## Итог
+## Outcome
 
-Письма вернулись в ящики, поиск заработал, дубли не созданы, кириллица цела. Ключ к успеху — аккуратный ключ дедупликации (`From, To, Subject, UTC-время`), проверка кодировок на всех этапах и сверка двух полей `mail_item` с реальным blob-файлом: `mod_content` и `blob_digest`.
+Messages returned to mailboxes, search worked, no duplicates were created, Cyrillic was preserved. The key was a careful dedup key (`From, To, Subject, UTC time`), consistent encoding at every stage, and matching two `mail_item` fields against the real blob file: `mod_content` and `blob_digest`.
